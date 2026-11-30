@@ -309,6 +309,7 @@ for ( Map.Entry<String, JsonNode> entry : samples.entrySet() ) {
 | `CancellationException` / `CANCELLED` | 로컬 실행 중단. 원격 동작의 정지를 보장하지 않음 |
 | `get(timeout, unit)`의 `TimeoutException` | 호출자의 대기만 종료. 연산 객체는 계속 실행 |
 | `getRemoteResult()` | 원격 명령 연산이 실제 수신한 결과. 관측 연산에는 없음 |
+| `getRemoteProgress()` | 원격 명령 연산의 최신 진행 상황(`RemoteProgress`). 이동 연산이 실행을 시작한 뒤에만 채워진다. 관측 연산에는 없음 |
 | `getProgress()` | 관측·조합 연산이 마지막으로 기록한 진행 상황. 예외 발생이나 취소 후에도 조회 가능 |
 
 작업 스레드의 외부 인터럽트는 동기 `run()`에서 `InterruptedException`, 비동기 실행의 `get()`에서
@@ -581,6 +582,20 @@ cause에 남는다. 시간 초과 예외(`OperationTimeoutException`)의 `cancel
 실행 전·결과 대기 중이거나, 시간 초과·통신 오류로 원격 결과를 받지 못했다면 비어 있다.
 시간 초과 뒤 백그라운드 폴러가 완료되더라도 이 스냅샷을 자동으로 채우지는 않는다.
 
+원격 명령 연산 객체의 `getRemoteProgress()`는 트윈이 `RUNNING` 세션 응답에 실은 진행 상황(트윈 설계서 6.6)의 최신 값을
+`Optional<RemoteProgress>`로 반환한다. `RemoteProgress`는 `operation`, `sessionEndpoint`, `phase`, `progress`(0~100),
+`message`를 갖는다. 트윈은 이동 연산이 계획을 끝내고 실행을 시작한 뒤에만 `progress`를 싣는다 — 계획한 궤적 길이 대비
+경과로 계산한 추정치이고, 실행 중에는 99를 넘지 않으며 정착 대기(`SETTLING`)에서 100이다. 계획 중 · 동기 연산 · 응답
+전이면 비어 있고, 연산이 끝난 뒤에도 마지막 값을 유지한다. 바뀔 때마다 받으려면 **실행 전에**
+`setProgressListener(listener)`를 설정한다. 리스너는 폴러 스레드에서 불리며, 예외를 던져도 연산은 계속된다.
+진행률은 대기 상태를 보여 줄 뿐이고 도달 판정은 결과 필드로 한다.
+
+```java
+MoveLinear move = MoveLinear.builder(twin, pose).settleTimeout(Duration.ofSeconds(10)).build();
+move.setProgressListener(p -> System.out.printf("%s %s%% %s%n", p.phase(), p.progress(), p.message()));
+MoveCheck check = move.run();
+```
+
 원격 비동기 결과 대기·정착 관측 중 인터럽트를 인식하면 로컬 실행은 `CANCELLED`가 된다.
 동기 HTTP 경로의 인식 조건과 제한은 아래 그리퍼 연산 절을 참고한다. 동기 `run()`은 원래
 `InterruptedException`을 전달하고, 비동기 결과의 `get()`은 `CancellationException`을 전달한다.
@@ -589,12 +604,15 @@ cause에 남는다. 시간 초과 예외(`OperationTimeoutException`)의 `cancel
 
 저수준 비동기 연산에는 `RobotTwinClient.startAsync(name, inputs)`가 반환하는 `AsyncOperation`을
 사용할 수 있다. `await(timeout)`은 원격 결과인 `OperationResult`를 반환하고,
-`cancel()`은 세션 취소를 요청한다.
+`cancel()`은 세션 취소를 요청한다. `getProgress()`는 마지막으로 받은 `RemoteProgress`를 반환하며,
+`startAsync(name, inputs, onProgress)`로 바뀔 때마다 알림을 받을 수 있다.
 이 객체의 `cancel()`도 세션을 확보하기 전에는 `false`를 반환한다.
 취소 요청에 202 응답을 받은 뒤에도 최종 상태를 확인할 때까지 주기적으로 조회한다.
 
-원격 연산 공통 기반은 공개 저수준 API `RobotTwinClient.run(operation, inputs, timeout, onStarted)`를
-사용한다. 비동기 연산이면 POST 요청과 주기적 상태 조회를 시작한 뒤, 결과를 기다리기 전에
+원격 연산 공통 기반은 공개 저수준 API `RobotTwinClient.run(operation, inputs, timeout, onStarted, onProgress)`를
+사용한다(`onProgress` 없는 4인자 판도 있다). `onProgress`는 폴링 중 `phase` · `progress` · `message`가 바뀔 때만
+불리며, 같은 값이 다시 오면 부르지 않고 동기 연산에는 부르지 않는다. `RUNNING` 응답의 이 부가 필드는 utils 의
+`RESTfulAsyncRpcClient.Builder.setRunningListener()`가 응답 원문으로 넘겨준다. 비동기 연산이면 POST 요청과 주기적 상태 조회를 시작한 뒤, 결과를 기다리기 전에
 호출 스레드에서 콜백을 실행해 `AsyncOperation`을 전달한다. 콜백이 실행됐다고 해서 서버가 요청을
 접수했거나 세션을 확보했다는 뜻은 아니다. 동기 연산은 콜백 없이 HTTP 결과를 반환한다.
 콜백에서는 전달받은 실행 객체를 보관하는 정도의 짧은 작업만 수행한다. 콜백이 오래 걸리면 결과 대기

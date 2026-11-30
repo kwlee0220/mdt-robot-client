@@ -5,8 +5,12 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
+import java.util.function.Consumer;
+
+import org.jetbrains.annotations.Nullable;
 
 import mdt.robot.client.OperationResult;
+import mdt.robot.client.RemoteProgress;
 import mdt.robot.client.RobotTwinClient;
 
 import utils.Preconditions;
@@ -48,6 +52,9 @@ public abstract class AbstractRobotTwinOperation<T> extends AbstractThreadedExec
 	private boolean m_cancelRequested;
 	// 연산 종류(동기/비동기)를 확인했는지와 그 결과. 동기 HTTP 호출은 취소할 수 없다.
 	private boolean m_kindResolved;
+	// 원격 연산의 최신 진행 상황(트윈 설계서 6.6)과 선택 리스너. 진행은 폴러 스레드가 갱신한다.
+	private volatile @Nullable RemoteProgress m_remoteProgress;
+	private volatile @Nullable Consumer<RemoteProgress> m_progressListener;
 	private boolean m_async;
 
 	protected AbstractRobotTwinOperation(RobotTwinClient twin, String operation, Duration timeout) {
@@ -78,6 +85,37 @@ public abstract class AbstractRobotTwinOperation<T> extends AbstractThreadedExec
 	public final Optional<OperationResult> getRemoteResult() {
 		synchronized ( m_control ) {
 			return Optional.ofNullable(m_remoteResult);
+		}
+	}
+
+	/**
+	 * 원격 연산의 최신 진행 상황을 반환한다 (트윈 설계서 6.6).
+	 * <p>
+	 * 비동기 이동 연산이 실행을 시작하면 트윈이 계획한 궤적 길이 대비 경과로 계산한 {@code progress} 와 설명을 준다.
+	 * 계획 중 · 동기 연산 · 아직 응답 전이면 비어 있다. 추정치이며 도달 판정에는 쓰지 않는다. 연산이 끝난 뒤에도
+	 * 마지막 값을 그대로 둔다.
+	 *
+	 * @return	최신 진행 상황.
+	 */
+	public final Optional<RemoteProgress> getRemoteProgress() {
+		return Optional.ofNullable(m_remoteProgress);
+	}
+
+	/**
+	 * 진행 상황이 바뀔 때마다 받을 리스너를 설정한다. <b>실행 전에</b> 설정한다 — 실행 중에 바꾸면 이후 알림부터 적용된다.
+	 * 리스너는 폴러 스레드에서 불리며, 예외를 던져도 연산은 계속된다.
+	 *
+	 * @param listener	진행 리스너. {@code null} 이면 해제한다.
+	 */
+	public final void setProgressListener(@Nullable Consumer<RemoteProgress> listener) {
+		m_progressListener = listener;
+	}
+
+	private void onRemoteProgress(RemoteProgress progress) {
+		m_remoteProgress = progress;
+		Consumer<RemoteProgress> listener = m_progressListener;
+		if ( listener != null ) {
+			listener.accept(progress);		// 예외는 RobotTwinClient 가 삼킨다
 		}
 	}
 
@@ -183,7 +221,7 @@ public abstract class AbstractRobotTwinOperation<T> extends AbstractThreadedExec
 					// 핸들을 받기 전에 기록된 취소. 세션 전이면 핸들이 기록해 두었다가 세션을 받는 즉시 보낸다.
 					remote.cancel();
 				}
-			});
+			}, this::onRemoteProgress);
 			synchronized ( m_control ) {
 				// 취소가 접수되었더라도 실제로 받은 최종 결과는 먼저 보존한다.
 				m_remoteResult = result;

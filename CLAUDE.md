@@ -64,6 +64,7 @@ Its robot README (`.../operation/robot/README.md`) documents the AAS inputs and 
 ## Contracts to preserve
 
 - **A target not reached is a normal result, not an exception.** Every result implements `StepVerdict`. Remote `FAILED`/`CANCELLED` and failed judgements (open loop, settle timeout, hold not confirmed) complete normally with `goalReached=false`. Exceptions mean the request was rejected, communication failed, the session was lost, or the caller cancelled or interrupted. `COMPLETED` never means "reached".
+- **Remote progress is read-only and best-effort.** `RobotTwinClient` reads `phase` · `progress` · `message` from each `RUNNING` session body (utils' `RESTfulAsyncRpcClient.Builder.setRunningListener`), notifies only on change, and swallows listener exceptions. Operations expose the latest as `getRemoteProgress()`; never use it to judge arrival.
 - **New twin inputs are sent only when the catalog declares them.** The twin's move schemas use `additionalProperties: false`, so an older twin rejects an unknown input with `400`. Check `RobotTwinClient.acceptsInput(operation, input)` first (e.g. `settle_timeout_sec` via `OperationChecks.twinSettles`) and keep the old client-side path as the fallback.
 - **Cancellation.**
   - A cancel during `STARTING` is latched and delivered once the session exists. Utils does the same before the session URL is known.

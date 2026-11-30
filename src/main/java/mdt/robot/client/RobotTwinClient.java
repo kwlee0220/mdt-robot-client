@@ -14,6 +14,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
@@ -318,7 +319,7 @@ public class RobotTwinClient {
 	public OperationResult run(String operation, @Nullable Map<String,?> inputs, Duration timeout) {
 		Map<String,JsonNode> args = toJsonInputs(inputs);
 		return isAsyncOperation(operation) ? runAsync(operation, args, timeout)
-											: runSync(operation, args, timeout, ignored -> { });
+											: runSync(operation, args, timeout, ignored -> { }, null);
 	}
 
 	/**
@@ -394,7 +395,7 @@ public class RobotTwinClient {
 	 * @param onStarted	같은 경우에 세션에 붙은 핸들을 받는다.
 	 */
 	private OperationResult runSync(String operation, Map<String,JsonNode> inputs, Duration timeout,
-									Consumer<AsyncOperation> onStarted) {
+									Consumer<AsyncOperation> onStarted, @Nullable Consumer<RemoteProgress> onProgress) {
 		RESTfulRpcClient rpc = RESTfulRpcClient.builder()
 												.setHttpClient(m_httpClient)
 												.setJsonMapper(m_mapper)
@@ -420,7 +421,7 @@ public class RobotTwinClient {
 			}
 			s_logger.warn("operation '{}' is now asynchronous on the twin; attaching to its session {}", operation, session);
 			checkOperationTimeout(timeout);
-			AsyncOperation execution = attachAsyncOperation(operation, session);
+			AsyncOperation execution = attachAsyncOperation(operation, session, onProgress);
 			onStarted.accept(execution);
 			return execution.await(timeout);
 		}
@@ -463,8 +464,17 @@ public class RobotTwinClient {
 	 * 세션 확보 전의 cancel()은 접수되어, 세션을 받는 즉시 DELETE로 전달된다.
 	 */
 	public AsyncOperation startAsync(String operation, Map<String,?> inputs) {
+		return startAsync(operation, inputs, null);
+	}
+
+	/**
+	 * {@link #startAsync(String, Map)} 에 진행 알림을 더한다. 알림 규칙은
+	 * {@link #run(String, Map, Duration, Consumer, Consumer)} 과 같다.
+	 */
+	public AsyncOperation startAsync(String operation, Map<String,?> inputs,
+									@Nullable Consumer<RemoteProgress> onProgress) {
 		Preconditions.checkArgument(isAsyncOperation(operation), "not an async operation: " + operation);
-		return startAsyncOperation(operation, toJsonInputs(inputs));
+		return startAsyncOperation(operation, toJsonInputs(inputs), onProgress);
 	}
 
 	/**
@@ -487,25 +497,41 @@ public class RobotTwinClient {
 	 */
 	public OperationResult run(String operation, Map<String,?> inputs, Duration timeout,
 			Consumer<AsyncOperation> onStarted) {
+		return run(operation, inputs, timeout, onStarted, null);
+	}
+
+	/**
+	 * {@link #run(String, Map, Duration, Consumer)} 에 진행 알림을 더한다.
+	 * <p>
+	 * 비동기 연산을 폴링하는 동안 {@code phase} · {@code progress} · {@code message} 가 바뀌면 {@code onProgress} 에
+	 * {@link RemoteProgress} 를 알린다(폴러 스레드에서 부른다). 같은 값이 다시 오면 알리지 않고, 동기 연산은 알리지 않는다.
+	 * 리스너가 예외를 던져도 연산은 계속된다. 최신 값은 {@link AsyncOperation#getProgress()} 로도 읽는다.
+	 *
+	 * @param onProgress	진행 리스너. {@code null} 이면 알리지 않는다.
+	 */
+	public OperationResult run(String operation, Map<String,?> inputs, Duration timeout,
+			Consumer<AsyncOperation> onStarted, @Nullable Consumer<RemoteProgress> onProgress) {
 		Preconditions.checkNotNullArgument(onStarted, "onStarted is null");
 		Map<String,JsonNode> args = toJsonInputs(inputs);
-		return isAsyncOperation(operation) ? runAsync(operation, args, timeout, onStarted)
-											: runSync(operation, args, timeout, onStarted);
+		return isAsyncOperation(operation) ? runAsync(operation, args, timeout, onStarted, onProgress)
+											: runSync(operation, args, timeout, onStarted, onProgress);
 	}
 
 	private OperationResult runAsync(String operation, Map<String,JsonNode> inputs, Duration timeout) {
-		return runAsync(operation, inputs, timeout, ignored -> { });
+		return runAsync(operation, inputs, timeout, ignored -> { }, null);
 	}
 
 	private OperationResult runAsync(String operation, Map<String,JsonNode> inputs, Duration timeout,
-			Consumer<AsyncOperation> onStarted) {
+			Consumer<AsyncOperation> onStarted, @Nullable Consumer<RemoteProgress> onProgress) {
 		checkOperationTimeout(timeout);
-		AsyncOperation execution = startAsyncOperation(operation, inputs);
+		AsyncOperation execution = startAsyncOperation(operation, inputs, onProgress);
 		onStarted.accept(execution);
 		return execution.await(timeout);
 	}
 
-	private AsyncOperation startAsyncOperation(String operation, Map<String,JsonNode> inputs) {
+	private AsyncOperation startAsyncOperation(String operation, Map<String,JsonNode> inputs,
+												@Nullable Consumer<RemoteProgress> onProgress) {
+		ProgressTracker tracker = new ProgressTracker(operation, onProgress);
 		RESTfulAsyncRpcClient poller = RESTfulAsyncRpcClient.builder()
 											.setHttpClient(m_httpClient)
 											.setJsonMapper(m_mapper)
@@ -514,21 +540,25 @@ public class RobotTwinClient {
 											.setOperationEndpoint(m_basePath + "/operations/" + operation)
 											.setRequestMessage(new RpcRequestMessage(inputs))
 											.setPollInterval(m_pollInterval)
+											.setRunningListener(tracker::onRunning)
 											.build();
-		AsyncOperation execution = new AsyncOperation(operation, poller);
+		AsyncOperation execution = new AsyncOperation(operation, poller, tracker);
 		poller.start();
 		return execution;
 	}
 
-	private AsyncOperation attachAsyncOperation(String operation, String sessionEndpoint) {
+	private AsyncOperation attachAsyncOperation(String operation, String sessionEndpoint,
+												@Nullable Consumer<RemoteProgress> onProgress) {
+		ProgressTracker tracker = new ProgressTracker(operation, onProgress);
 		RESTfulAsyncRpcClient poller = RESTfulAsyncRpcClient.builder()
 											.setHttpClient(m_httpClient)
 											.setJsonMapper(m_mapper)
 											.setBaseUrl(m_baseUrl)
 											.setSessionEndpoint(sessionEndpoint)
 											.setPollInterval(m_pollInterval)
+											.setRunningListener(tracker::onRunning)
 											.build();
-		AsyncOperation execution = new AsyncOperation(operation, poller);
+		AsyncOperation execution = new AsyncOperation(operation, poller, tracker);
 		poller.start();
 		return execution;
 	}
@@ -543,14 +573,55 @@ public class RobotTwinClient {
 	}
 
 	/** 원격 연산의 결과 대기와 취소 요청을 위한 핸들. 취소 접수와 정지 완료는 다르다. */
+	/** RUNNING 응답에서 진행 상황을 읽어 바뀐 것만 알린다. 폴러 스레드에서 불린다. */
+	private static final class ProgressTracker {
+		private final String m_operation;
+		private final @Nullable Consumer<RemoteProgress> m_listener;
+		private volatile @Nullable RemoteProgress m_latest;
+
+		ProgressTracker(String operation, @Nullable Consumer<RemoteProgress> listener) {
+			m_operation = operation;
+			m_listener = listener;
+		}
+
+		void onRunning(JsonNode body) {
+			RemoteProgress previous = m_latest;
+			RemoteProgress current = RemoteProgress.fromJson(m_operation,
+					previous != null ? previous.sessionEndpoint() : null, body);
+			if ( current.equals(previous) ) {
+				return;
+			}
+			m_latest = current;
+			if ( m_listener != null ) {
+				try {
+					m_listener.accept(current);
+				}
+				catch ( RuntimeException e ) {
+					// 알림은 부가 기능이다 — 리스너의 실패가 연산을 막지 않는다.
+					s_logger.warn("progress listener failed: operation={}, cause={}", m_operation, e.toString());
+				}
+			}
+		}
+	}
+
 	public final class AsyncOperation {
 		private final String m_operation;
 		private final RESTfulAsyncRpcClient m_poller;
+		private final ProgressTracker m_tracker;
 		private boolean m_cancelAccepted;
 
-		private AsyncOperation(String operation, RESTfulAsyncRpcClient poller) {
+		private AsyncOperation(String operation, RESTfulAsyncRpcClient poller, ProgressTracker tracker) {
 			m_operation = operation;
 			m_poller = poller;
+			m_tracker = tracker;
+		}
+
+		/**
+		 * 마지막으로 받은 진행 상황을 반환한다 (트윈 설계서 6.6). 아직 {@code RUNNING} 응답을 받지 못했으면 비어 있다.
+		 * 연산이 끝난 뒤에도 마지막 값을 그대로 둔다.
+		 */
+		public Optional<RemoteProgress> getProgress() {
+			return Optional.ofNullable(m_tracker.m_latest);
 		}
 
 		public OperationResult await() {
