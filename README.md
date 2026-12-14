@@ -209,6 +209,7 @@ for ( Map.Entry<String, JsonNode> entry : samples.entrySet() ) {
 |---|---|
 | 기준 표본 이후 변수가 새로 발행됐는지 | [WaitForFreshVariable](#614-waitforfreshvariable-관측-연산-객체) |
 | 팔 위치가 일정 시간 허용 범위 안에 머물렀는지 | [WaitUntilArmStill](#63-waituntilarmstill-관측-연산-객체) |
+| 팔 관절(손목 회전 포함)이 일정 시간 허용 범위 안에 머물렀는지 | [WaitUntilJointsStill](#waituntiljointsstill-팔-관절-정착-확인) |
 | 특정 물체의 위치·회전이 정착했는지 | [WaitUntilObjectStill](#64-waituntilobjectstill-물체-관측-연산) |
 | 두 변수의 품질·좌표계·수신 시각 차이를 확인하며 물체 오프셋을 측정할지 | [MeasureObjectOffset](#65-measureobjectoffset-물체-오프셋-관측) |
 
@@ -225,10 +226,11 @@ for ( Map.Entry<String, JsonNode> entry : samples.entrySet() ) {
 | 장면 레시피 적용 | [ResetScene](#613-resetscene-연산-객체) | `Check.goalReached()`, 선택적 `observation()` 안의 `Result.goalReached()` |
 | 변수의 새 발행 기다리기 | [WaitForFreshVariable](#614-waitforfreshvariable-관측-연산-객체) | `Result.goalReached()` |
 | 팔 위치 정착 확인 | [WaitUntilArmStill](#63-waituntilarmstill-관측-연산-객체) | `Result.goalReached()`, `pose()`, `summary()` |
+| 팔 관절 정착 확인 | [WaitUntilJointsStill](#waituntiljointsstill-팔-관절-정착-확인) | `Result.goalReached()`, `positions()`, `summary()` |
 | 선택한 물체의 위치·회전 정착 확인 | [WaitUntilObjectStill](#64-waituntilobjectstill-물체-관측-연산) | `Result.goalReached()` |
 | 물체 중심과 도구 기준점 사이의 오프셋 측정 | [MeasureObjectOffset](#65-measureobjectoffset-물체-오프셋-관측) | `Result.goalReached()`와 측정에 사용한 값 |
 | 열기 → 접근 → 하강 → 파지 목표 확인 | [Grasp](#610-grasp-조합-연산-객체) | `Check.goalReached()`, `graspAttempted()` |
-| Grasp + 들어 올리기, 선택적 유지 확인 | [Pick](#611-pick-조합-연산-객체) | `Check.goalReached()`, `holdVerdict()`, `hold()` |
+| Grasp + 관절 정착 확인 + 들어 올리기, 선택적 유지 확인 | [Pick](#611-pick-조합-연산-객체) | `Check.goalReached()`, `holdVerdict()`, `hold()` |
 | 접근 → 하강 → 개방 → 후퇴 | [Place](#612-place-조합-연산-객체) | `Check.goalReached()`, `releaseConfirmed()`, `retreatReached()` |
 | 쥔 원기둥의 바닥점을 입구 수평 위치에 맞추기 | [AlignHeldObject](#615-alignheldobject-물체-정렬) | `Check.goalReached()`, `stopReason()`, `errorM()` |
 
@@ -454,9 +456,9 @@ MoveCheck check = move.run();
 
 ### 6.2. 관측 연산의 공통 실행·진단
 
-`WaitUntilArmStill`, `WaitUntilObjectStill`, `WaitForFreshVariable`, `MeasureObjectOffset`은 `AbstractObservationOperation<R, P>`를 상속한다. `R`은 실행 결과의 타입이고, `P`는 진행 정보를 담는 타입이다. 공통 기반 클래스는 작업 스레드 관리, 취소, 인터럽트 전달을 담당한다. 또한 다른 스레드에서도 최신 진행 정보를 읽을 수 있도록 `volatile` 필드에 스냅샷을 저장한다. 여기서 **스냅샷**은 특정 시점의 상태를 담은 기록으로, 이후 실행이 진행돼도 이미 받은 기록은 바뀌지 않는다. 표본의 유효성 검사와 정착·갱신 여부 판단은 각 연산이 담당한다.
+`WaitUntilArmStill`, `WaitUntilJointsStill`, `WaitUntilObjectStill`, `WaitForFreshVariable`, `MeasureObjectOffset`은 `AbstractObservationOperation<R, P>`를 상속한다. `R`은 실행 결과의 타입이고, `P`는 진행 정보를 담는 타입이다. 공통 기반 클래스는 작업 스레드 관리, 취소, 인터럽트 전달을 담당한다. 또한 다른 스레드에서도 최신 진행 정보를 읽을 수 있도록 `volatile` 필드에 스냅샷을 저장한다. 여기서 **스냅샷**은 특정 시점의 상태를 담은 기록으로, 이후 실행이 진행돼도 이미 받은 기록은 바뀌지 않는다. 표본의 유효성 검사와 정착·갱신 여부 판단은 각 연산이 담당한다.
 
-네 연산의 진단 정보는 공통 인터페이스인 `ObservationDiagnostics<?>`로 조회할 수 있다. `WaitUntilArmStill`·`WaitUntilObjectStill`의 `Diagnostics`는 같은 이름의 필드(`reads`, `freshSamples`, `duplicates`, `resets`, `rejections`)를 쓰고, 공통 접근자는 그 필드를 돌려준다.
+다섯 연산의 진단 정보는 공통 인터페이스인 `ObservationDiagnostics<?>`로 조회할 수 있다. `WaitUntilArmStill`·`WaitUntilObjectStill`의 `Diagnostics`는 같은 이름의 필드(`reads`, `freshSamples`, `duplicates`, `resets`, `rejections`)를 쓰고, 공통 접근자는 그 필드를 돌려준다.
 
 | 공통 접근자 | 의미 |
 |---|---|
@@ -524,6 +526,20 @@ Pose pose = Pose.fromJson(result.pose().orElseThrow()); // 추가 조회 없이 
 `timeout=0`이면 조회 없이 `NO_VALID_SAMPLE` 결과로 끝난다. 제한 시간이 지난 뒤 도착한 표본으로는 성공을 판정하지 않는다. 기간은 나노초 `long`으로 표현 가능한 범위여야 하며 초과하면 생성자에서 거부한다. `get(timeout, unit)`의 시간 초과는 호출자의 대기만 끝낸다. 시작 중 `cancel(true)`는 기록되어 관측을 시작하기 전에 `CANCELLED`로 끝나고, 실행 후 `cancel(false)`는 `false`다. 실행 중 취소가 접수되어도 블로킹 HTTP는 즉시 중단되지 않을 수 있으며, 관측 제한 시간이 지나도 진행 중인 HTTP 요청을 강제로 끊지는 않는다. HTTP 시간 초과는 관측 시간 초과의 `TIMEOUT` 결과와 다르다.
 
 외부 인터럽트를 인식하면 `run()`은 플래그를 해제하고 `InterruptedException`을 전달하며, `start()/get()`은 `CancellationException`을 전달한다. HTTP 예외의 인터럽트 원인도 보존하고, 인터럽트 신호 없이 HTTP 시간이 초과되면 통신 실패로 처리한다. 이 클래스는 GET으로 상태만 조회하며 세션 취소나 비상정지 요청을 보내지 않는다. 원격 명령 결과가 없으므로 `getRemoteResult()`도 제공하지 않는다. HTTP 인터럽트 분류는 `RobotTwinClient`의 동기 실행과 GET 경로가 공유한다. `readRaw()` 등 조회 API를 직접 호출하면 인터럽트 플래그를 유지한 `RuntimeInterruptedException`을 받으며 HTTP 원인도 보존된다.
+
+#### WaitUntilJointsStill 팔 관절 정착 확인
+
+`WaitUntilJointsStill`은 `joint_states`의 새로 받은 유효 표본으로 팔 관절의 정착을 확인한다. `ee_pose`는 위치만 보므로 손목 회전을 놓친다. `Pick`이 파지 직후 들어 올리기 전에 이 연산을 실행한다(`SETTLE` 단계). 물체를 무는 동안 손목이 돌아가는데(Isaac에서 약 0.3초, `panda_joint5` 약 -40 mrad) 그리퍼의 `at_goal`은 그보다 먼저 서므로, 그 사이에 들어 올리기를 계획하면 MoveIt이 계획 시작점과 최신 상태의 차이(허용 0.01 rad)를 넘었다며 실행을 거부한다.
+
+이름에 `finger`가 든 관절은 판정에서 뺀다. 파지 중에는 접촉으로 계속 떨려 정착을 막기 때문이다. 표본 선택·구간 재시작·진단·취소 규칙은 `WaitUntilArmStill`과 같고, 다른 점은 다음과 같다.
+
+| 항목 | `WaitUntilJointsStill` |
+|---|---|
+| 읽는 변수 | `GET /variables/joint_states` (`value.position = {관절 이름: rad}`) |
+| 정착 조건 | 모든 팔 관절이 구간 시작점에서 `toleranceRad` 안에 `quiet` 동안 머문다 |
+| `Options.DEFAULT` | `timeout` 3초, `toleranceRad` 0.002, `quiet` 200 ms, `poll` 50 ms (Isaac 실측 정착은 1 mrad 기준 0.22~0.25초) |
+| 결과 값 | `positions()`: 팔 관절 이름 → rad (이름순, 손가락 제외) |
+| 추가 재시작 이유 | `JOINT_SET_CHANGED` (팔 관절 이름 집합이 바뀜) |
 
 ### 6.4. WaitUntilObjectStill 물체 관측 연산
 
@@ -833,7 +849,7 @@ JsonNode width = check.result().output("width");
 | `StepResult<S>` | 단계 이름, 판정(`verdict()`, 구체 타입은 `verdictAs(MoveCheck.class)` 등), 원격 결과, 예외와 목표 확인 여부 |
 | `StepwiseProgress<S>` | 현재 단계, 단계 기록, 진입한 단계 집합과 취소 전달 상태를 담는 불변 스냅샷 |
 
-단계의 하위 연산은 `StepVerdict`를 돌려주는 연산이어야 하며, 그렇지 않으면 컴파일되지 않는다. 이동·그리퍼 연산과 `ResetScene`, `WaitUntilArmStill`, `WaitUntilObjectStill`, `MeasureObjectOffset`, `WaitForFreshVariable`, 조합 연산(`Grasp` 등)이 해당한다. 정해진 단계 목록을 차례로 실행하는 연산은 `AbstractStepSequenceOperation`(생성자에 목록)을, 실행 중에 다음 단계를 정하는 연산은 `AbstractStepwiseOperation`(추상 메서드 `nextStep`)을 상속한다. `Pick`·`Place`·`AlignHeldObject`는 인자를 역할 이름으로 받는 빌더(`Pick.builder(twin)`, `Place.builder(twin)`, `AlignHeldObject.builder(twin, objectName).entry(...).commandZ(...).commandOrientation(...).acceptRadiusM(...)`)도 제공한다.
+단계의 하위 연산은 `StepVerdict`를 돌려주는 연산이어야 하며, 그렇지 않으면 컴파일되지 않는다. 이동·그리퍼 연산과 `ResetScene`, `WaitUntilArmStill`, `WaitUntilJointsStill`, `WaitUntilObjectStill`, `MeasureObjectOffset`, `WaitForFreshVariable`, 조합 연산(`Grasp` 등)이 해당한다. 정해진 단계 목록을 차례로 실행하는 연산은 `AbstractStepSequenceOperation`(생성자에 목록)을, 실행 중에 다음 단계를 정하는 연산은 `AbstractStepwiseOperation`(추상 메서드 `nextStep`)을 상속한다. `Pick`·`Place`·`AlignHeldObject`는 인자를 역할 이름으로 받는 빌더(`Pick.builder(twin)`, `Place.builder(twin)`, `AlignHeldObject.builder(twin, objectName).entry(...).commandZ(...).commandOrientation(...).acceptRadiusM(...)`)도 제공한다.
 
 생성자는 단계 목록을 복사한다. 목록이 비어 있거나, 같은 단계가 중복되거나, 같은 하위 객체를 여러 번 사용하거나, 이미 시작한 객체를 넣으면 거부한다. 하위 연산의 시작과 취소는 조합 연산이 관리하므로 호출자가 하위 객체를 따로 실행하거나 취소해서는 안 된다. 공통 입력 검사는 패키지 내부 보조 클래스인 `OperationInputs`에서 처리한다.
 
@@ -916,11 +932,12 @@ Isaac에서도 파지 목표는 `at_goal`로 판정한다. 현재 [그리퍼 노
 
 ### 6.11. Pick 조합 연산 객체
 
-`Pick`은 `Grasp`의 네 단계 뒤에 들어 올리기(`LIFT`)를 더한 조합 연산이다. 유지 판정 설정(`Pick.HoldCheck`)을 주면 파지 직후(`MEASURE_GRIP`)와 들어 올린 뒤(`MEASURE_HELD`)에 `MeasureObjectOffset`으로 물린 위치 (물체 중심 - 도구 기준점)를 재고, 두 값의 차이로 물체가 그리퍼와 함께 올라왔는지 판정한다. Python `pick_n_place.pick()`(열기 → 접근 → 하강 → 파지 → 접근 자세로 상승)에 대응한다.
+`Pick`은 `Grasp`의 네 단계 뒤에 팔 관절 정착 확인(`SETTLE`)과 들어 올리기(`LIFT`)를 더한 조합 연산이다. 유지 판정 설정(`Pick.HoldCheck`)을 주면 파지 직후(`MEASURE_GRIP`)와 들어 올린 뒤(`MEASURE_HELD`)에 `MeasureObjectOffset`으로 물린 위치 (물체 중심 - 도구 기준점)를 재고, 두 값의 차이로 물체가 그리퍼와 함께 올라왔는지 판정한다. Python `pick_n_place.pick()`(열기 → 접근 → 하강 → 파지 → 관절 정착 대기 → 접근 자세로 상승)에 대응한다.
 
 | 단계 | 하위 연산 | 다음 단계로 넘어가는 조건 |
 |---|---|---|
 | `OPEN` · `APPROACH` · `DESCEND` · `GRASP` | `Grasp`와 같음 | `Grasp`와 같음 |
+| `SETTLE` | `WaitUntilJointsStill` (`Options.settle`) | 팔 관절 정착 확인(`goalReached=true`). 상한 안에 멈추지 않으면 들어 올리지 않고 `failedStage=SETTLE`로 끝난다 |
 | `MEASURE_GRIP` (`HoldCheck`가 있을 때만) | `MeasureObjectOffset` | `goalReached=true` |
 | `LIFT` | `MoveLinear` | 들어 올린 위치의 `goalReached=true` |
 | `MEASURE_HELD` (`HoldCheck`가 있을 때만) | `MeasureObjectOffset` | `goalReached=true`, 이어서 유지 판정 |
@@ -948,7 +965,7 @@ Position held = check.hold().orElseThrow().afterLift().offset();   // 놓기 자
 
 그래서 두 측정 사이에 도구 기준점이 실제로 `2 × toleranceM` 이상 움직여야(`Hold.liftM`) 판정할 수 있다. 덜 움직였으면 상승이 짧았거나 상승 뒤 관측이 갱신되지 않아 상승 전 값이 다시 온 것이므로, 같은 `MEASURE_HELD` 실패에 `holdVerdict=UNDETERMINED`("유지 판정 불가")로 보고한다. 생성자도 `HoldCheck`를 줬을 때, 하강·상승이 각각 축별 허용 오차 (`MoveLinear`의 도달 판정은 각 축 오차의 최댓값이다) 안에서 덜 갔다고 가정한 최소 상승이 `2 × toleranceM`보다 짧으면 거부한다. 축마다 `max(0, |dᵢ| − descent 허용 오차 − lift 허용 오차)`를 구한 벡터의 크기가 그 최소 상승이다. 수직 상승이면 명령 거리가 `2 × toleranceM + 두 허용 오차`(기본 30 mm) 이상이어야 하고, 대각선이면 더 길어야 한다(30 mm 대각선은 최소 12.7 mm라 거부된다). `steps()`의 `MEASURE_HELD` 기록은 측정 자체의 성공이며 유지 판정이 아니다. 진행 중에는 `getProgress().holdVerdict()`로 읽는다 (두 측정을 마치기 전에는 `NOT_CHECKED`). 그리퍼의 `at_goal` (파지 목표에서는 물체에 막혀 멈춤)만으로는 원하는 물체를 들었는지 알 수 없으므로 장면 관측으로 확인하는 것이다. 물체 형상은 쓰지 않으며, 놓기 직전까지 유지되는지나 미끄러진 원인은 판정하지 않는다. 도구 기준점은 펑션베이에서 `AS_REPORTED`(grasp_center), Isaac Panda Hand에서 `PANDA_HAND_TCP`를 쓴다. 유지 판정은 `tcpReference`와 무관하다(두 물린 위치의 차이에서 기준점의 고정 오프셋이 상쇄된다). `tcpReference`는 `Hold`가 보고하는 물린 위치 값, 즉 놓기 자세 계산에 쓰는 값에만 영향을 준다.
 
-`HoldCheck`가 `null`이면 측정 단계 없이 다섯 단계만 실행하고 `hold()`는 비어 있다. 이때 `goalReached=true`는 `Grasp`와 마찬가지로 실제 파지를 보장하지 않는다. 유지 판정에 실패해도 그리퍼를 닫은 채 들어 올린 자세에서 멈추며 자동 개방·복귀·재시도는 하지 않는다. 결과 분류, `graspAttempted`, 취소·인터럽트·`timeout`의 의미는 `Grasp`와 같다. 측정 단계에는 `HoldCheck.measure`의 시간 상한(기본 5초)이 따로 적용된다.
+`HoldCheck`가 `null`이면 측정 단계 없이 여섯 단계만 실행하고 `hold()`는 비어 있다. 이때 `goalReached=true`는 `Grasp`와 마찬가지로 실제 파지를 보장하지 않는다. 유지 판정에 실패해도 그리퍼를 닫은 채 들어 올린 자세에서 멈추며 자동 개방·복귀·재시도는 하지 않는다. 결과 분류, `graspAttempted`, 취소·인터럽트·`timeout`의 의미는 `Grasp`와 같다. 측정 단계에는 `HoldCheck.measure`의 시간 상한(기본 5초)이 따로 적용된다.
 
 peg 삽입처럼 들기 전에 기하 판정이 필요한 작업은 `Pick` 대신 `Grasp`를 쓰고, 판정한 뒤에 따로 들어 올린다.
 
@@ -1245,7 +1262,7 @@ flowchart TB
     API --> Sequence["AbstractStepwiseOperation<br/>순차 단계 실행·취소 전달"]
     Sequence --> Fixed["AbstractStepSequenceOperation<br/>정해진 단계 목록"]
     Remote --> Commands["MoveLinear · MoveToNamedTarget<br/>MoveToJoints<br/>MoveGripperToNamedTarget<br/>ResetScene"]
-    Observe --> Observations["WaitUntilArmStill · WaitForFreshVariable<br/>WaitUntilObjectStill<br/>MeasureObjectOffset"]
+    Observe --> Observations["WaitUntilArmStill · WaitUntilJointsStill · WaitForFreshVariable<br/>WaitUntilObjectStill<br/>MeasureObjectOffset"]
     Fixed --> Composites["Grasp · Pick · Place"]
     Sequence --> Align["AlignHeldObject<br/>nextStep()으로 단계 결정"]
 ```

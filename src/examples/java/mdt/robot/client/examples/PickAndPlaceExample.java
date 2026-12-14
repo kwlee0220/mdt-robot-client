@@ -20,6 +20,7 @@ import mdt.robot.client.operation.Pick;
 import mdt.robot.client.operation.Place;
 import mdt.robot.client.operation.ResetScene;
 import mdt.robot.client.operation.WaitForFreshVariable;
+import mdt.robot.client.operation.WaitUntilJointsStill;
 
 /**
  * <b>연산 조합 — 장면 재배치 · 집기 · 회전 이송 · 놓기.</b> 로봇과 장면을 움직인다. mock · Isaac 전용.
@@ -97,7 +98,7 @@ public final class PickAndPlaceExample {
 		Pose above = PandaHand.toArmCommand(Geometry.aboveOf(grasp, CLEARANCE_M));
 		Pick.HoldCheck holdCheck = mock ? null : Pick.HoldCheck.of(objectName, MeasureObjectOffset.TcpReference.PANDA_HAND_TCP);
 		Pick picking = Pick.builder(twin).approachPose(above).graspPose(PandaHand.toArmCommand(grasp)).liftPose(above)
-								.holdCheck(holdCheck).options(new Pick.Options(move, move, move, "open", closeTarget)).build();
+								.holdCheck(holdCheck).options(new Pick.Options(move, move, move, "open", closeTarget, WaitUntilJointsStill.Options.DEFAULT)).build();
 		Pick.Check pickCheck;
 		try { pickCheck = picking.run(); }
 		catch ( InterruptedException | ExecutionException | java.util.concurrent.CancellationException e ) {

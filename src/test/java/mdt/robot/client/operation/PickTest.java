@@ -41,6 +41,7 @@ class PickTest {
 	private static final String GRIPPER = "/operations/move_gripper_to_target";
 	private static final String MOVE = "/operations/move_linear";
 	private static final String BATCH = "/variables?names=ee_pose,scene_objects";
+	private static final String JOINTS = "/variables/joint_states";
 	private static final Pose ABOVE = new Pose(new Position(0.4, 0.1, 0.3), Geometry.DOWN);
 	private static final Pose TARGET = ABOVE.withPosition(new Position(0.4, 0.1, 0.1));
 	private static final Pose LIFT = ABOVE.withPosition(new Position(0.4, 0.1, 0.25));
@@ -50,7 +51,8 @@ class PickTest {
 	private static final double[] HELD_TOOL = { 0.001, 0.002, 0.03 };
 	private static final Pick.Options FAST = new Pick.Options(MoveLinear.Options.DEFAULT,
 			MoveLinear.Options.DEFAULT.withVelocityScaling(0.1), MoveLinear.Options.DEFAULT.withVelocityScaling(0.15),
-			"open", "grasp");
+			"open", "grasp", new WaitUntilJointsStill.Options(Duration.ofSeconds(2), 0.002, Duration.ofMillis(30),
+															Duration.ofMillis(10)));
 	private static final Pick.HoldCheck BOX = Pick.HoldCheck.of("box", MeasureObjectOffset.TcpReference.AS_REPORTED)
 			.withMeasure(new MeasureObjectOffset.Options(Duration.ofMillis(300), Duration.ofMillis(100), Duration.ofMillis(10)));
 
@@ -71,29 +73,47 @@ class PickTest {
 	/** 이동이 목표 앞에서 멈추는 거리(m). 허용 오차보다 작으면 도달로 판정된다. */
 	private double m_shortfall;
 	private final List<JsonNode> m_bodies = new ArrayList<>();
+	private boolean m_wristTurning;
+	private double m_joint5 = 0.5;
+	private boolean m_fingerJitter;
 
 	@BeforeEach void setUp() throws Exception {
 		server = new FakeTwinServer().operation("move_linear", "sync").operation("move_gripper_to_target", "sync");
 		server.on("POST", GRIPPER, this::gripper).on("POST", MOVE, this::move);
 		server.on("GET", BATCH, req -> FakeTwinServer.json(200, batch()));
+		server.on("GET", JOINTS, req -> FakeTwinServer.json(200, joints()));
 	}
 	@AfterEach void tearDown() throws Exception { server.close(); }
 
-	@Test void withoutObjectNameRunsFiveStagesWithoutObserving() throws Exception {
+	@Test void doesNotLiftWhileTheWristIsStillTurning() throws Exception {
+		synchronized ( this ) { m_wristTurning = true; }
+		Pick.Options options = FAST.withSettle(FAST.settle().withTimeout(Duration.ofMillis(300)));
+		Pick.Check check = new Pick(server.client(), ABOVE, TARGET, LIFT, null, options).run();
+		assertFalse(check.goalReached());
+		assertTrue(check.graspAttempted());
+		assertEquals(Pick.Stage.SETTLE, check.failedStage());
+		assertTrue(check.failureReason().startsWith("팔 관절 정착 확인 불가"), check.failureReason());
+		// 하강 한 번과 접근 한 번만 보냈다. 들어 올리지 않았다.
+		assertEquals(2, server.requests("POST " + MOVE).size());
+	}
+
+	@Test void withoutObjectNameRunsSixStagesWithoutObserving() throws Exception {
 		Pick.Check check = new Pick(server.client(), ABOVE, TARGET, LIFT, null, FAST).run();
 		assertTrue(check.goalReached());
 		assertTrue(check.graspAttempted());
 		assertNull(check.failedStage());
 		assertEquals(Pick.HoldVerdict.NOT_CHECKED, check.holdVerdict());
 		assertTrue(check.hold().isEmpty());
-		assertEquals(List.of(Pick.Stage.OPEN, Pick.Stage.APPROACH, Pick.Stage.DESCEND, Pick.Stage.GRASP, Pick.Stage.LIFT),
+		assertEquals(List.of(Pick.Stage.OPEN, Pick.Stage.APPROACH, Pick.Stage.DESCEND, Pick.Stage.GRASP, Pick.Stage.SETTLE, Pick.Stage.LIFT),
 						stages(check));
 		synchronized ( this ) {
 			assertEquals(5, m_bodies.size());
 			assertEquals(LIFT.toJson(), m_bodies.get(4).get("pose"));
 			assertEquals(0.15, m_bodies.get(4).path("velocity_scaling").asDouble());
 		}
-		assertTrue(server.requests("GET /variables").isEmpty());
+		// 관절 정착 확인(joint_states)만 읽고 물체 관측(ee_pose·scene_objects)은 하지 않는다.
+		assertFalse(server.requests("GET " + JOINTS).isEmpty());
+		assertTrue(server.requests("GET /variables?").isEmpty());
 	}
 
 	@Test void heldObjectPassesHoldCheck() throws Exception {
@@ -160,7 +180,7 @@ class PickTest {
 		assertFalse(check.goalReached());
 		assertEquals(Pick.Stage.LIFT, check.failedStage());
 		assertEquals(List.of(Pick.Stage.OPEN, Pick.Stage.APPROACH, Pick.Stage.DESCEND, Pick.Stage.GRASP,
-							Pick.Stage.MEASURE_GRIP, Pick.Stage.LIFT), stages(check));
+							Pick.Stage.SETTLE, Pick.Stage.MEASURE_GRIP, Pick.Stage.LIFT), stages(check));
 		assertTrue(check.hold().isEmpty());
 	}
 
@@ -178,7 +198,7 @@ class PickTest {
 									Pick.HoldCheck.of("other", MeasureObjectOffset.TcpReference.AS_REPORTED), FAST).run();
 		assertEquals(Pick.Stage.MEASURE_GRIP, check.failedStage());
 		assertEquals(MeasureObjectOffset.Rejection.OBJECT_MISSING,
-					check.steps().get(4).verdictAs(MeasureObjectOffset.Result.class).orElseThrow().diagnostics().lastRejection());
+					check.steps().get(5).verdictAs(MeasureObjectOffset.Result.class).orElseThrow().diagnostics().lastRejection());
 	}
 
 	@Test void rejectionPropagatesAsExecutionException() {
@@ -439,6 +459,19 @@ class PickTest {
 				"pose", Map.of("position", position(center), "orientation", Map.of("x", 0, "y", 0, "z", 0, "w", 1)));
 		return Map.of("quality", m_sceneQuality, "received_at", Instant.now().toString(),
 				"value", Map.of("header", Map.of("frame_id", "panda_link0"), "objects", Map.of("box", box)));
+	}
+
+	/** joint_states 응답(joint_state_map 모양). m_wristTurning이면 읽을 때마다 panda_joint5가 10 mrad씩 돈다. */
+	private synchronized Map<String,Object> joints() {
+		if ( m_wristTurning ) { m_joint5 -= 0.01; }
+		Map<String,Object> position = new java.util.TreeMap<>();
+		for ( int i = 1; i <= 7; ++i ) { position.put("panda_joint" + i, 0.1 * i); }
+		position.put("panda_joint5", m_joint5);
+		// 손가락은 접촉으로 떨린다. 정착 판정에서 빠져야 한다.
+		m_fingerJitter = !m_fingerJitter;
+		position.put("panda_finger_joint1", m_fingerJitter ? 0.023 : 0.02);
+		return Map.of("quality", "OK", "received_at", Instant.now().toString(),
+						"value", Map.of("position", position, "velocity", Map.of(), "effort", Map.of()));
 	}
 
 	private synchronized Map<String,Object> batch() {

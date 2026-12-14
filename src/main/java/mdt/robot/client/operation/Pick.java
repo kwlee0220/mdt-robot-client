@@ -15,9 +15,15 @@ import mdt.robot.client.RobotTwinClient;
 import utils.Preconditions;
 
 /**
- * 열기 → 접근 → 하강 → 파지 → 들어 올리기를 순서대로 수행하는 조합 연산. Grasp에 들어 올리기를 더한 것이다.
+ * 열기 → 접근 → 하강 → 파지 → 팔 관절 정착 확인 → 들어 올리기를 순서대로 수행하는 조합 연산.
+ * Grasp에 정착 확인과 들어 올리기를 더한 것이다.
  * 생성자는 통신하지 않으며 run() 또는 start()/get()으로 한 번 실행한다.
  * 목표 자세는 서버 기본 EE 프레임 기준의 절대 pose다. 자동 좌표 변환이나 높이 계산은 하지 않는다.
+ * <p>
+ * SETTLE 단계({@link WaitUntilJointsStill})는 파지 뒤 팔 관절이 멈출 때까지 기다린다. 물체를 무는 동안 손목이 돌아갈 수
+ * 있는데 그리퍼의 at_goal은 그보다 먼저 서므로, 그 사이에 들어 올리기를 계획하면 MoveIt이 계획 시작점과 최신 상태의
+ * 차이(허용 0.01 rad)를 넘었다며 실행을 거부한다(Isaac 쌓기 수집 69건 중 6건). 상한 안에 멈추지 않으면 SETTLE에서
+ * goalReached=false로 끝나고 들어 올리지 않는다.
  * <p>
  * {@link HoldCheck}를 주면 파지 직후(MEASURE_GRIP)와 들어 올린 뒤(MEASURE_HELD)에 물린 위치(물체 중심 - 도구 기준점)를 잰다.
  * 두 값을 각 측정의 도구 자세로 도구 좌표계에 옮겨 비교하고, 차이가 {@code HoldCheck.toleranceM} 이하이면 물체가
@@ -42,7 +48,7 @@ import utils.Preconditions;
  * Pick 대신 Grasp를 쓰고 판정 뒤에 따로 들어 올린다. 취소·자원 점유 계약은 Grasp와 같다.
  */
 public final class Pick extends AbstractStepSequenceOperation<Pick.Stage, Pick.Check> {
-	public enum Stage { OPEN, APPROACH, DESCEND, GRASP, MEASURE_GRIP, LIFT, MEASURE_HELD }
+	public enum Stage { OPEN, APPROACH, DESCEND, GRASP, SETTLE, MEASURE_GRIP, LIFT, MEASURE_HELD }
 
 	/** 유지 판정에 필요한 최소 상승 거리 = 이 값 × HoldCheck.toleranceM. */
 	static final double MIN_LIFT_FACTOR = 2.0;
@@ -55,14 +61,16 @@ public final class Pick extends AbstractStepSequenceOperation<Pick.Stage, Pick.C
 	 * @param lift			들어 올리기 이동 옵션.
 	 * @param openTarget	개방 목표 이름.
 	 * @param graspTarget	파지 목표 이름.
+	 * @param settle		파지 뒤 팔 관절 정착 확인 옵션.
 	 */
 	public record Options(MoveLinear.Options approach, MoveLinear.Options descent, MoveLinear.Options lift,
-			String openTarget, String graspTarget) {
-		/** 각 이동 뒤 최대 10초 정착 관측. */
+			String openTarget, String graspTarget, WaitUntilJointsStill.Options settle) {
+		/** 각 이동 뒤 최대 10초 정착 관측, 파지 뒤 관절 정착은 {@link WaitUntilJointsStill.Options#DEFAULT}. */
 		public static final Options DEFAULT = new Options(
 				MoveLinear.Options.DEFAULT.withSettleTimeout(Duration.ofSeconds(10)),
 				MoveLinear.Options.DEFAULT.withSettleTimeout(Duration.ofSeconds(10)),
-				MoveLinear.Options.DEFAULT.withSettleTimeout(Duration.ofSeconds(10)), "open", "grasp");
+				MoveLinear.Options.DEFAULT.withSettleTimeout(Duration.ofSeconds(10)), "open", "grasp",
+				WaitUntilJointsStill.Options.DEFAULT);
 
 		public Options {
 			Preconditions.checkNotNullArgument(approach, "approach options is null");
@@ -70,10 +78,14 @@ public final class Pick extends AbstractStepSequenceOperation<Pick.Stage, Pick.C
 			Preconditions.checkNotNullArgument(lift, "lift options is null");
 			validateName(openTarget, "openTarget");
 			validateName(graspTarget, "graspTarget");
+			Preconditions.checkNotNullArgument(settle, "settle options is null");
 		}
 
 		public Options withLift(MoveLinear.Options value) {
-			return new Options(approach, descent, value, openTarget, graspTarget);
+			return new Options(approach, descent, value, openTarget, graspTarget, settle);
+		}
+		public Options withSettle(WaitUntilJointsStill.Options value) {
+			return new Options(approach, descent, lift, openTarget, graspTarget, value);
 		}
 	}
 
@@ -268,7 +280,8 @@ public final class Pick extends AbstractStepSequenceOperation<Pick.Stage, Pick.C
 				new Step<>(Stage.OPEN, new MoveGripperToNamedTarget(twin, options.openTarget(), timeout)),
 				new Step<>(Stage.APPROACH, new MoveLinear(twin, approachPose, options.approach(), timeout)),
 				new Step<>(Stage.DESCEND, new MoveLinear(twin, graspPose, options.descent(), timeout)),
-				new Step<>(Stage.GRASP, new MoveGripperToNamedTarget(twin, options.graspTarget(), timeout))));
+				new Step<>(Stage.GRASP, new MoveGripperToNamedTarget(twin, options.graspTarget(), timeout)),
+				new Step<>(Stage.SETTLE, new WaitUntilJointsStill(twin, options.settle()))));
 		if ( holdCheck != null ) {
 			steps.add(new Step<>(Stage.MEASURE_GRIP, measure(twin, holdCheck)));
 		}
